@@ -250,7 +250,7 @@ tfoot td { border-bottom: none; font-weight: 600; }
         </div>
         <div class="field">
           <label for="period">Pay period</label>
-          <input id="period" type="month">
+          <input id="period" type="month" placeholder="YYYY-MM">
         </div>
       </div>
 
@@ -342,7 +342,6 @@ tfoot td { border-bottom: none; font-weight: 600; }
   };
 
   let state = load() || structuredClone(SAMPLE);
-  if (!Array.isArray(state.adjustments)) state.adjustments = [];
   let uid = 0;
   state.crew.forEach(w => { if (typeof w.id === "number") uid = Math.max(uid, w.id); });
   state.crew.forEach(w => { if (typeof w.id !== "number") w.id = ++uid; });
@@ -356,7 +355,15 @@ tfoot td { border-bottom: none; font-weight: 600; }
   const signed = cents => (cents > 0 ? "+" : cents < 0 ? "−" : "") + fmt.format(Math.abs(cents) / 100);
 
   function load() {
-    try { const raw = localStorage.getItem(KEY); return raw ? JSON.parse(raw) : null; } catch (e) { return null; }
+    try {
+      const s = JSON.parse(localStorage.getItem(KEY));
+      if (!s || !Array.isArray(s.crew)) return null;
+      s.crew = s.crew.filter(w => w && typeof w === "object");
+      s.crew.forEach(w => { if (typeof w.name !== "string") w.name = ""; });
+      s.adjustments = (Array.isArray(s.adjustments) ? s.adjustments : []).filter(a =>
+        a && Number.isFinite(a.cents) && Array.isArray(a.from) && a.from.every(f => f && Number.isFinite(f.cents)));
+      return s;
+    } catch (e) { return null; }
   }
   function save() {
     try {
@@ -387,10 +394,12 @@ tfoot td { border-bottom: none; font-weight: 600; }
       const [nameIn, hoursIn, rm] = row.children;
       nameIn.value = w.name;
       hoursIn.value = w.hours === "" || w.hours == null ? "" : w.hours;
+      const markHours = () => hoursIn.setAttribute("aria-invalid", Number(w.hours) < 0 ? "true" : "false");
+      markHours();
       nameIn.addEventListener("input", () => { w.name = nameIn.value; touched(); });
       hoursIn.addEventListener("input", () => {
         w.hours = hoursIn.value === "" ? "" : Number(hoursIn.value);
-        hoursIn.setAttribute("aria-invalid", hoursIn.value !== "" && !(Number(hoursIn.value) >= 0) ? "true" : "false");
+        markHours();
         touched();
       });
       rm.addEventListener("click", () => {
@@ -418,8 +427,8 @@ tfoot td { border-bottom: none; font-weight: 600; }
 
   // Current numbers for every worker: hours, calculated cents, adjustment cents, final cents.
   function figures() {
-    const pool = Number(state.pool) > 0 ? Number(state.pool) : 0;
-    const poolCents = Math.round(pool * 100);
+    const poolCents = Number(state.pool) > 0 ? Math.round(Number(state.pool) * 100) : 0;
+    const pool = poolCents / 100;
     const hours = state.crew.map(w => (Number(w.hours) > 0 ? Number(w.hours) : 0));
     const totalH = hours.reduce((a, b) => a + b, 0);
     const calc = split(poolCents, hours);
@@ -497,15 +506,18 @@ tfoot td { border-bottom: none; font-weight: 600; }
 
     renderAdjustments();
 
+    const badHours = rows.filter((r, i) => Number(state.crew[i].hours) < 0);
     const negative = rows.filter(r => r.final < 0);
     let msg = "";
     if (!state.crew.length) msg = "Add at least one worker to split the tips.";
     else if (pool <= 0) msg = "Enter the total tips to see payouts.";
+    else if (badHours.length) msg = `Hours can't be negative. Fix the hours for ${badHours.map(r => r.name).join(", ")}.`;
     else if (totalH <= 0) msg = "Enter hours for at least one worker.";
     else if (negative.length) msg = `${negative.map(r => r.name).join(", ")} would get less than $0 after adjustments. Undo or change an adjustment below.`;
     $("alert").textContent = msg;
     $("alert").hidden = !msg;
     $("pdf").disabled = !!msg;
+    $("copy").disabled = !!msg;
 
     if (editing !== null) refreshEditor();
   }
@@ -544,8 +556,6 @@ tfoot td { border-bottom: none; font-weight: 600; }
     editing = id;
     const r = lastResult.find(x => x.id === id);
     picked = new Set(lastResult.filter(x => x.id !== id).map(x => x.id));
-    $("ed-title").textContent = `Change tips for ${r.name}`;
-    $("ed-amount-label").textContent = `New amount for ${r.name} (now ${money(r.final)})`;
     $("ed-amount").value = (r.final / 100).toFixed(2);
     $("ed-reason").value = "";
     $("editor").hidden = false;
@@ -563,6 +573,7 @@ tfoot td { border-bottom: none; font-weight: 600; }
   function plan() {
     const r = lastResult.find(x => x.id === editing);
     if (!r) return { error: "That worker is no longer on the list." };
+    if (!(lastSummary.pool > 0 && lastSummary.totalH > 0)) return { r, error: "Enter the total tips and hours first." };
     const raw = $("ed-amount").value;
     if (raw === "" || !(Number(raw) >= 0)) return { r, error: "Enter an amount of $0 or more." };
     const target = Math.round(Number(raw) * 100);
@@ -576,7 +587,10 @@ tfoot td { border-bottom: none; font-weight: 600; }
       const short = others.filter((o, i) => o.final - parts[i].cents < 0);
       if (short.length) {
         const max = others.reduce((a, o) => a + Math.max(o.final, 0), 0);
-        return { r, diff, others, parts, error: `This would take ${short.map(o => o.name).join(", ")} below $0. Select more people or use a smaller amount (the selected people have ${money(max)} in total).` };
+        const fix = short.length < others.length
+          ? "Unselect them, select more people or use a smaller amount."
+          : `Select more people or use a smaller amount (the selected people have ${money(max)} in total).`;
+        return { r, diff, others, parts, error: `This would take ${short.map(o => o.name).join(", ")} below $0. ${fix}` };
       }
     }
     return { r, diff, others, parts };
@@ -587,6 +601,8 @@ tfoot td { border-bottom: none; font-weight: 600; }
     const r = p.r;
     const diff = p.diff || 0;
     if (r) {
+      $("ed-title").textContent = `Change tips for ${r.name}`;
+      $("ed-amount-label").textContent = `New amount for ${r.name} (now ${money(r.final)})`;
       $("ed-diff").innerHTML = "";
       if (p.diff === undefined) { /* invalid amount */ }
       else if (diff === 0) $("ed-diff").textContent = `No change from ${r.name}'s current ${money(r.final)}.`;
@@ -694,10 +710,17 @@ tfoot td { border-bottom: none; font-weight: 600; }
   });
 
   // ---- PDF ----
+  // The built-in PDF fonts only cover Western European characters, so number and date
+  // formats from other locales (e.g. French thousands spaces) would print as garbage.
+  const PDF_LOCALE = "en-US";
+  const pdfFmt = new Intl.NumberFormat(PDF_LOCALE, { style: "currency", currency: "USD" });
+  const pdfNum = new Intl.NumberFormat(PDF_LOCALE, { maximumFractionDigits: 2 });
+
   function periodLabel(p) {
-    if (!p) return "";
-    const [y, m] = p.split("-").map(Number);
-    return new Date(y, m - 1, 1).toLocaleDateString(undefined, { month: "long", year: "numeric" });
+    // Browsers without a month picker show a plain text box, so this can be any text.
+    const match = /^(\d{4})-(0[1-9]|1[0-2])$/.exec((p || "").trim());
+    if (!match) return (p || "").trim();
+    return new Date(Number(match[1]), Number(match[2]) - 1, 1).toLocaleDateString(PDF_LOCALE, { month: "long", year: "numeric" });
   }
 
   function buildPdf() {
@@ -710,26 +733,27 @@ tfoot td { border-bottom: none; font-weight: 600; }
     const biz = (state.business || "").trim();
     const period = periodLabel(state.period);
     const hasAdj = state.adjustments.length > 0;
-    const pdfMoney = c => money(c);
-    const pdfSigned = c => (c > 0 ? "+" : c < 0 ? "-" : "") + money(Math.abs(c));
+    const pdfMoney = c => pdfFmt.format(c / 100);
+    const pdfSigned = c => (c > 0 ? "+" : c < 0 ? "-" : "") + pdfMoney(Math.abs(c));
     let y = M;
 
     doc.setFillColor(...green); doc.rect(0, 0, W, 6, "F");
     doc.setFont("helvetica", "bold"); doc.setFontSize(20); doc.setTextColor(...ink);
-    doc.text(biz || "Tip Distribution Report", M, y + 10);
-    y += 32;
+    const title = doc.splitTextToSize(biz || "Tip Distribution Report", W - 2 * M);
+    doc.text(title, M, y + 10);
+    y += 32 + (title.length - 1) * 23;
     doc.setFont("helvetica", "normal"); doc.setFontSize(11); doc.setTextColor(...muted);
     if (biz) { doc.text("Tip Distribution Report", M, y); y += 16; }
     doc.text(`Pay period: ${period || "Not specified"}`, M, y);
-    doc.text(`Prepared: ${new Date().toLocaleDateString(undefined, { year: "numeric", month: "long", day: "numeric" })}`, W - M, y, { align: "right" });
+    doc.text(`Prepared: ${new Date().toLocaleDateString(PDF_LOCALE, { year: "numeric", month: "long", day: "numeric" })}`, W - M, y, { align: "right" });
     y += 14;
     doc.setDrawColor(213, 221, 217); doc.setLineWidth(0.75); doc.line(M, y, W - M, y);
     y += 28;
 
     const stats = [
-      ["Total tips", fmt.format(lastSummary.pool)],
-      ["Total hours", num.format(lastSummary.totalH)],
-      ["Rate per hour", fmt.format(lastSummary.rate)],
+      ["Total tips", pdfFmt.format(lastSummary.pool)],
+      ["Total hours", pdfNum.format(lastSummary.totalH)],
+      ["Rate per hour", pdfFmt.format(lastSummary.rate)],
       ["Workers paid", String(lastResult.filter(r => r.final > 0).length)]
     ];
     const cw = (W - 2 * M) / stats.length;
@@ -745,10 +769,10 @@ tfoot td { border-bottom: none; font-weight: 600; }
     const sum = k => lastResult.reduce((a, r) => a + r[k], 0);
     const head = hasAdj ? ["#", "Worker", "Hours", "Share", "Calculated", "Adjustment", "Tip amount"] : ["#", "Worker", "Hours", "Share", "Tip amount"];
     const body = lastResult.map((r, i) => {
-      const base = [i + 1, r.name, num.format(r.hours), (r.share * 100).toFixed(2) + "%"];
+      const base = [i + 1, r.name, pdfNum.format(r.hours), (r.share * 100).toFixed(2) + "%"];
       return hasAdj ? [...base, pdfMoney(r.calc), r.adj ? pdfSigned(r.adj) : "-", pdfMoney(r.final)] : [...base, pdfMoney(r.final)];
     });
-    const footBase = ["", "Total", num.format(lastSummary.totalH), lastSummary.totalH ? "100.00%" : "0%"];
+    const footBase = ["", "Total", pdfNum.format(lastSummary.totalH), lastSummary.totalH ? "100.00%" : "0%"];
     const foot = hasAdj ? [...footBase, pdfMoney(sum("calc")), pdfSigned(sum("adj")) || "$0.00", pdfMoney(sum("final"))] : [...footBase, pdfMoney(sum("final"))];
     const adjCol = hasAdj ? 5 : -1;
 
@@ -801,7 +825,7 @@ tfoot td { border-bottom: none; font-weight: 600; }
     if (y > H - 170) { doc.addPage(); y = M; }
     doc.setFont("helvetica", "normal"); doc.setFontSize(9); doc.setTextColor(...muted);
     const note = doc.splitTextToSize(
-      `Method: tips are shared in proportion to hours worked. Rate per hour = total tips ÷ total hours (${fmt.format(lastSummary.pool)} ÷ ${num.format(lastSummary.totalH)} = ${fmt.format(lastSummary.rate)}). Each worker's calculated tips = rate × their hours, rounded to the cent; leftover cents go to the largest remainders.` +
+      `Method: tips are shared in proportion to hours worked. Rate per hour = total tips ÷ total hours (${pdfFmt.format(lastSummary.pool)} ÷ ${pdfNum.format(lastSummary.totalH)} = ${pdfFmt.format(lastSummary.rate)}). Each worker's calculated tips = rate × their hours, rounded to the cent; leftover cents go to the largest remainders.` +
       (hasAdj ? " Adjustments move money between workers and are listed above with their reasons. The total paid out still equals the total tips." : " Payouts equal the total tips."),
       W - 2 * M
     );
@@ -818,7 +842,9 @@ tfoot td { border-bottom: none; font-weight: 600; }
     for (let p = 1; p <= pages; p++) {
       doc.setPage(p);
       doc.setFontSize(8); doc.setTextColor(...muted);
-      doc.text([biz, "Tip Distribution Report", period].filter(Boolean).join("  ·  "), M, H - 30);
+      const footer = ["Tip Distribution Report", period].filter(Boolean).join("  ·  ");
+      const bizFit = biz && doc.splitTextToSize(biz, W - 2 * M - 60 - doc.getTextWidth("  ·  " + footer))[0];
+      doc.text([bizFit, footer].filter(Boolean).join("  ·  "), M, H - 30);
       doc.text(`Page ${p} of ${pages}`, W - M, H - 30, { align: "right" });
     }
     return doc.output("blob");
@@ -829,8 +855,10 @@ tfoot td { border-bottom: none; font-weight: 600; }
 
   $("pdf").addEventListener("click", async () => {
     if (!window.jspdf) { flash("The PDF tool didn't load. Check your connection and reload the page."); return; }
-    const blob = buildPdf();
     const filename = `tip-report-${state.period || "month"}.pdf`;
+    let blob;
+    try { blob = buildPdf(); }
+    catch (err) { flash("Couldn't build the PDF. Check your connection and reload the page."); return; }
     try {
       if (downloads) {
         await downloads.save({ filename, data: blob });
